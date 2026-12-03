@@ -18,9 +18,11 @@ A Wi-Fi internet radio for the **M5Stack Cardputer ADV** (it also runs on the or
 | | |
 | --- | --- |
 | ![Now playing](docs/screen-player.png) | ![My stations](docs/screen-my-stations.png) |
-| Now playing: station, song title, codec and buffer | My stations, your own list from the SD card |
+| Now playing: station, song title, battery, volume, codec and buffer | My stations, your own list from the SD card |
 | ![Browse genres](docs/screen-browse.png) | ![Top USA chart](docs/screen-chart.png) |
 | Browse: top charts by genre, USA or worldwide | A chart; `s` saves the station that's playing |
+| ![Help screen](docs/screen-help.png) | |
+| Help (`h`): the keys, with the web remote's address at the top | |
 
 ## Web remote
 
