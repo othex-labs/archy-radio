@@ -40,7 +40,7 @@
 #include "ArchyStream.h"
 #include "ArchyHls.h"
 
-#define APP_VERSION "1.1.5"
+#define APP_VERSION "1.1.6"
 
 // Cardputer SD card and the Cap LoRa module share one SPI bus.
 static constexpr int SD_SCK = 40, SD_MISO = 39, SD_MOSI = 14, SD_CS = 12;
@@ -202,12 +202,14 @@ static void parseStations(const String& text) {
 
 static void loadStations() {
   if (sdReady) {
+    // Note whether the file is there before close(): a closed File tests false.
     File f = SD.open(STATION_FILE);
-    String text = f ? f.readString() : String();
-    if (f) f.close();
+    bool found = f;
+    String text = found ? f.readString() : String();
+    if (found) f.close();
     bool untouchedOld = text.startsWith(STARTER_V100_FIRST_LINE) && text.indexOf("BBC World Service,") > 0 &&
                         text.length() < 900;
-    if (!f || untouchedOld) {
+    if (!found || untouchedOld) {
       File w = SD.open(STATION_FILE, FILE_WRITE);
       if (w) { w.print(STARTER_LIST); w.close(); }
       text = STARTER_LIST;
