@@ -11,6 +11,7 @@ A Wi-Fi internet radio for the **M5Stack Cardputer ADV** (it also runs on the or
 - **Wi-Fi setup on the device:** pick your network and type its password once; it's remembered (up to five networks)
 - **Big, easy-to-read text:** soft gray on near-black with teal highlights
 - **Battery gauge** next to the volume, brightness keys, and a screen-off mode that keeps the music playing
+- **Web remote:** open the radio's address on your phone or computer to skip stations, set the volume, edit your station list, search for stations by name, browse the charts, control the screen and reboot the radio; an optional PIN keeps it yours
 
 ## Screens
 
@@ -20,6 +21,19 @@ A Wi-Fi internet radio for the **M5Stack Cardputer ADV** (it also runs on the or
 | Now playing: station, song title, codec and buffer | My stations, your own list from the SD card |
 | ![Browse genres](docs/screen-browse.png) | ![Top USA chart](docs/screen-chart.png) |
 | Browse: top charts by genre, USA or worldwide | A chart; `s` saves the station that's playing |
+
+## Web remote
+
+Once the radio is on Wi-Fi it serves its own remote control page. Its address shows on the screen when it connects and at the top of the help screen (`h`); `http://archyradio.local` works too on most phones and computers. The page comes from the radio itself, so it works on a home network with no internet.
+
+| | | | |
+| --- | --- | --- | --- |
+| ![Now playing on the web remote](docs/web-now.png) | ![Editing My stations on the web remote](docs/web-stations.png) | ![Searching stations on the web remote](docs/web-browse.png) | ![Web remote settings](docs/web-settings.png) |
+| Now playing, skip and volume | Edit, reorder, add or remove stations; download or upload the list | Search by name (the 10 most played matches) or load a genre chart: tap to play, Save to keep | Brightness, screen off, battery, Wi-Fi and reboot |
+
+- **Your list stays safe:** saving from the page writes the new list next to the old one first and keeps the old one as `station_list.txt.bak`.
+- **Passwords stay on the radio:** Wi-Fi networks are added on the radio itself (`w`); the page only shows their names and can forget one.
+- **PIN:** press `k` on the radio to set a PIN of up to 8 digits (leave it empty for none). The page asks for it once and remembers it; five wrong tries lock it for 30 seconds.
 
 ## Install
 
@@ -44,10 +58,11 @@ On first start, pick your Wi-Fi network and type its password. After that it con
 | `w` | Wi-Fi networks |
 | `[` `]` | screen brightness down / up (remembered) |
 | `o` | screen off; the radio keeps playing and any key turns the screen back on |
-| `h` | help |
+| `k` | PIN for the web remote (empty = no PIN) |
+| `h` | help, with the web remote's address at the top |
 | `` ` `` (Esc) | back |
 
-On the Wi-Fi password screen every key types; `Del` erases, `Tab` cancels and `Enter` joins.
+On the Wi-Fi password screen every key types; `Del` erases, `Tab` cancels and `Enter` joins. The PIN screen takes digits; `Enter` saves and `` ` `` cancels.
 
 ## Your station list
 
@@ -59,7 +74,7 @@ Classic Vinyl HD,https://icecast.walmradio.com:8443/classic
 Radio Paradise,https://stream.radioparadise.com/mp3-192
 ```
 
-The file is created the first time the radio runs, with a starter list of listener-supported stations that publish their stream links for any player (Radio Paradise, SomaFM, KEXP and others). Edit it on a computer, or save stations from the genre charts with `s`.
+The file is created the first time the radio runs, with a starter list of listener-supported stations that publish their stream links for any player (Radio Paradise, SomaFM, KEXP and others). Edit it on a computer, from the web remote, or save stations from the genre charts with `s`.
 
 ## Build it yourself
 
@@ -90,7 +105,7 @@ Archy Radio is built on these open-source projects (the app image contains them,
 | [M5Unified](https://github.com/m5stack/M5Unified), [M5Cardputer](https://github.com/m5stack/M5Cardputer), [M5GFX](https://github.com/m5stack/M5GFX) by M5Stack | display, keyboard, speaker; `AudioOutputM5Speaker` follows M5Unified's ESP8266Audio example | MIT |
 | efont Unicode fonts, (c) 2000-2001 /efont/ The Electronic Font Open Laboratory, inside M5GFX | the on-screen text | BSD 3-clause |
 | [ArduinoJson](https://arduinojson.org) by Benoît Blanchon | reading the station directory | MIT |
-| [Arduino core for the ESP32](https://github.com/espressif/arduino-esp32) and ESP-IDF by Espressif | Wi-Fi, https, SD card | LGPL-2.1 / Apache-2.0 |
+| [Arduino core for the ESP32](https://github.com/espressif/arduino-esp32) and ESP-IDF by Espressif | Wi-Fi, https, SD card, the web remote's server and archyradio.local | LGPL-2.1 / Apache-2.0 |
 
 Station directory: [radio-browser.info](https://www.radio-browser.info), a free, community-run list. Stations and their streams belong to their broadcasters; Archy Radio only plays the public links they publish.
 

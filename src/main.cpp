@@ -11,10 +11,15 @@
 // Wi-Fi: the first time, pick your network and type its password; it's
 // remembered. (Launcher keeps its passwords encrypted, so they can't be reused.)
 //
+// Web remote: once on Wi-Fi the radio serves a page at its address (shown on
+// the help screen) and at http://archyradio.local: play, volume, edit My
+// stations, browse charts, brightness and screen. k sets an optional PIN.
+//
 // Keys:  , /  previous / next station      ; .  volume up / down
 //        Enter  my stations    b  browse genres    w  Wi-Fi    h  help
 //        m  mute    r  reconnect    s  save station    1-9  my station 1-9
 //        [ ]  brightness down / up    o  screen off (any key turns it back on)
+//        k  web remote PIN
 //        `  (Esc) back
 //
 // Audio: ESP8266Audio decodes, AudioOutputM5Speaker hands the PCM to
@@ -25,6 +30,8 @@
 #include <SD.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <esp_rom_sys.h>
 #include <esp_system.h>
 #include <Preferences.h>
@@ -40,8 +47,9 @@
 #include "AudioOutputM5Speaker.h"
 #include "ArchyStream.h"
 #include "ArchyHls.h"
+#include "WebPage.h"
 
-#define APP_VERSION "1.1.7"
+#define APP_VERSION "1.2.1"
 
 // Cardputer SD card and the Cap LoRa module share one SPI bus.
 static constexpr int SD_SCK = 40, SD_MISO = 39, SD_MOSI = 14, SD_CS = 12;
@@ -162,11 +170,13 @@ static bool mountSD() {
   return SD.begin(SD_CS, SPI, 4000000);  // slow cards
 }
 
-static const char* STARTER_LIST =
-  "# Archy Radio stations: one per line, Name,URL\n"
-  "# http or https; MP3 or AAC; .m3u, .pls and HLS (.m3u8) links work too.\n"
-  "# Edit this file on the SD card to make your own list (up to 100 stations),\n"
+#define LIST_HEADER \
+  "# Archy Radio stations: one per line, Name,URL\n" \
+  "# http or https; MP3 or AAC; .m3u, .pls and HLS (.m3u8) links work too.\n" \
+  "# Edit this file on the SD card to make your own list (up to 100 stations),\n" \
   "# or press s in Archy Radio to save a station you found under Browse.\n"
+static const char* STARTER_LIST =
+  LIST_HEADER
   // Listener-supported stations that publish their stream links for any player.
   "Radio Paradise,https://stream.radioparadise.com/mp3-192\n"
   "Radio Paradise Mellow,https://stream.radioparadise.com/mellow-192\n"
@@ -183,10 +193,10 @@ static const char* STARTER_LIST =
 static const char* STARTER_V100_FIRST_LINE =
   "# Archy Radio stations: one per line, Name,URL  (http or https, MP3 or AAC, .m3u/.pls ok)";
 
-static void parseStations(const String& text) {
-  stations.clear();
+static std::vector<Station> parseList(const String& text) {
+  std::vector<Station> list;
   int start = 0;
-  while (start < (int)text.length() && stations.size() < MAX_STATIONS) {
+  while (start < (int)text.length() && list.size() < MAX_STATIONS) {
     int end = text.indexOf('\n', start);
     if (end < 0) end = text.length();
     String line = text.substring(start, end);
@@ -194,18 +204,38 @@ static void parseStations(const String& text) {
     line.trim();
     if (line.isEmpty() || line[0] == '#') continue;
     // The URL starts at the comma before "http", so names may contain commas.
-    int at = line.lastIndexOf(",http");
+    String lower = line;
+    lower.toLowerCase();
+    int at = lower.lastIndexOf(",http");
     if (at < 0) at = line.indexOf(',');
     Station s;
     if (at < 0) { s.url = line; s.name = line; }
     else { s.name = line.substring(0, at); s.url = line.substring(at + 1); }
     s.name.trim(); s.url.trim();
-    if (s.url.startsWith("http")) stations.push_back(s);
+    int colon = s.url.indexOf(':');
+    if (colon > 0 && colon < 6) {  // "HTTPS://..." plays like "https://..."
+      String scheme = s.url.substring(0, colon);
+      scheme.toLowerCase();
+      s.url = scheme + s.url.substring(colon);
+    }
+    if (s.url.startsWith("http")) list.push_back(s);
   }
+  return list;
 }
+
+static void parseStations(const String& text) { stations = parseList(text); }
+
+static const char* NEW_FILE = "/station_list.new";
+static const char* BAK_FILE = "/station_list.txt.bak";
 
 static void loadStations() {
   if (sdReady) {
+    // A web save that lost power between its renames leaves the list as
+    // .new (written and checked) or only as .bak: put it back.
+    if (!SD.exists(STATION_FILE)) {
+      if (SD.exists(NEW_FILE)) SD.rename(NEW_FILE, STATION_FILE);
+      else if (SD.exists(BAK_FILE)) SD.rename(BAK_FILE, STATION_FILE);
+    }
     // Note whether the file is there before close(): a closed File tests false.
     File f = SD.open(STATION_FILE);
     bool found = f;
@@ -224,16 +254,34 @@ static void loadStations() {
   }
 }
 
+static uint32_t listRev = 1;  // goes up whenever My stations change, so the web page knows
+
+// A name as the station file can hold it: one line, not starting with #.
+static String fileName(String name) {
+  name.replace("\r", " ");
+  name.replace("\n", " ");
+  name.trim();
+  while (name.startsWith("#")) { name.remove(0, 1); name.trim(); }
+  return name;
+}
+
+// Writes `text` and tells whether all of it reached the card.
+static bool writeAll(File& f, const String& text) {
+  return text.length() > 0 && f.print(text) == text.length();
+}
+
 static bool saveStation(const Station& s) {
   for (auto& m : stations) if (m.url == s.url) return true;  // already there
   if (!sdReady || stations.size() >= MAX_STATIONS) return false;
+  Station add{fileName(s.name), s.url};
+  if (add.name.isEmpty()) add.name = add.url;
   File f = SD.open(STATION_FILE, FILE_APPEND);
   if (!f) return false;
-  String name = s.name;
-  name.replace("\n", " ");
-  f.print("\n" + name + "," + s.url + "\n");
+  bool ok = writeAll(f, "\n") && writeAll(f, add.name) && writeAll(f, ",") && writeAll(f, add.url) && writeAll(f, "\n");
   f.close();
-  stations.push_back(s);
+  if (!ok) return false;
+  stations.push_back(add);
+  listRev++;
   return true;
 }
 
@@ -541,6 +589,57 @@ static String niceGenre(const char* g) {
   return s;
 }
 
+// Asks radio-browser for stations and keeps the first `keep` playable ones in
+// `charted`. Returns how many it found (`charted` is left alone on 0), or -1
+// when no server answered.
+static int fetchStations(const String& query, size_t keep) {
+  static const char* hosts[] = {"http://de1.api.radio-browser.info", "http://de2.api.radio-browser.info",
+                                "https://fi1.api.radio-browser.info"};
+  JsonDocument filter;
+  filter["name"] = true;
+  filter["url_resolved"] = true;
+  filter["codec"] = true;
+  filter["hls"] = true;
+  uint32_t started = millis();
+  for (auto host : hosts) {
+    if (millis() - started > 15000) break;  // the keys and the web remote wait meanwhile
+    ArchyHttp net;
+    String url = String(host) + "/json/stations/search?" + query;
+    if (!net.get(url, false, 8000)) continue;
+    // One station at a time, so a long answer never has to fit in memory at once.
+    Stream& in = *net.stream();
+    std::vector<Station> found;
+    bool broken = !in.find('[');
+    JsonDocument doc;
+    while (!broken && found.size() < keep) {
+      DeserializationError err = deserializeJson(doc, in, DeserializationOption::Filter(filter));
+      if (err) {
+        // "[]" (nothing matched) ends at once with InvalidInput; anything else is a broken answer.
+        broken = !(err == DeserializationError::InvalidInput && found.empty());
+        if (broken) logf("[radio] chart json: %s\n", err.c_str());
+        break;
+      }
+      JsonObject s = doc.as<JsonObject>();
+      String codec = s["codec"] | "";
+      bool isHls = (s["hls"] | 0) != 0;
+      bool ok = codec == "MP3" || codec == "AAC" || codec == "AAC+" || (isHls && codec == "UNKNOWN");
+      String name = s["name"] | "";
+      String u = s["url_resolved"] | "";
+      name.trim();
+      if (ok && !name.isEmpty() && u.startsWith("http") &&
+          !std::any_of(found.begin(), found.end(), [&](const Station& x) { return x.name == name; }))
+        found.push_back({name, u});
+      if (!in.findUntil(",", "]")) break;
+    }
+    net.end();
+    if (broken) continue;
+    if (found.empty()) return 0;
+    charted = std::move(found);
+    return charted.size();
+  }
+  return -1;
+}
+
 // Fills `charted` with the most played stations of a genre. False on failure.
 static bool loadChart(int genre) {
   String query = "order=clickcount&reverse=true&hidebroken=true&limit=80";
@@ -549,48 +648,22 @@ static bool loadChart(int genre) {
     query += "&tagExact=true&tag=" + urlEncode(GENRES[genre]);
     if (usOnly) query += "&countrycode=US";
   }
-  static const char* hosts[] = {"http://de1.api.radio-browser.info", "http://de2.api.radio-browser.info",
-                                "https://fi1.api.radio-browser.info"};
-  JsonDocument filter;
-  filter[0]["name"] = true;
-  filter[0]["url_resolved"] = true;
-  filter[0]["codec"] = true;
-  filter[0]["hls"] = true;
-  for (auto host : hosts) {
-    ArchyHttp net;
-    String url = String(host) + "/json/stations/search?" + query;
-    if (!net.get(url, false, 8000)) continue;
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, *net.stream(), DeserializationOption::Filter(filter));
-    net.end();
-    if (err) { logf("[radio] chart json: %s\n", err.c_str()); continue; }
-    charted.clear();
-    for (JsonObject s : doc.as<JsonArray>()) {
-      String codec = s["codec"] | "";
-      bool isHls = (s["hls"] | 0) != 0;
-      bool ok = codec == "MP3" || codec == "AAC" || codec == "AAC+" || (isHls && codec == "UNKNOWN");
-      String name = s["name"] | "";
-      String u = s["url_resolved"] | "";
-      name.trim();
-      if (!ok || name.isEmpty() || !u.startsWith("http")) continue;
-      if (std::any_of(charted.begin(), charted.end(), [&](const Station& x) { return x.name == name; })) continue;
-      charted.push_back({name, u});
-      if (charted.size() >= 50) break;
-    }
-    return !charted.empty();
-  }
-  return false;
+  return fetchStations(query, 50) > 0;
 }
 
 // ---------------------------------------------------------------- UI state
 
-enum Mode { PLAYER, MY_LIST, GENRE_LIST, CHART, WIFI_LIST, WIFI_PASS, HELP };
+enum Mode { PLAYER, MY_LIST, GENRE_LIST, CHART, WIFI_LIST, WIFI_PASS, PIN_ENTRY, HELP };
 static Mode mode = PLAYER;
 static int cursor = 0;            // highlighted row in the current list
 static int genreCursor = 0;
 static int playingFrom = 0;       // 0 = my stations, 1 = the chart
 static int playingIndex = -1;
 static String passSsid, passText;
+static String pinText, webPin;    // the web remote's PIN; empty = none
+static WebServer web(80);
+static bool webOn = false;        // started once Wi-Fi is up
+static uint32_t rebootAt = 0;     // when the web remote asked for a restart
 static String toast;
 static uint32_t toastUntil = 0;
 static int scroll = 0;
@@ -602,7 +675,7 @@ static void applyVolume() { M5Cardputer.Speaker.setVolume(muted ? 0 : volume); }
 
 static void setBrightness(int b) {
   brightness = std::max(16, std::min(255, b));
-  M5Cardputer.Display.setBrightness(brightness);
+  if (!screenOff) M5Cardputer.Display.setBrightness(brightness);
   prefs.putInt("bri", brightness);
 }
 
@@ -833,9 +906,23 @@ static void drawScreen() {
       c.drawString("Tab cancel", 4, 110);
       break;
     }
+    case PIN_ENTRY: {
+      c.fillScreen(BG);
+      drawHeader("Web remote PIN");
+      c.setFont(FONT);
+      c.setTextColor(DIM);
+      c.drawString("Digits, or empty for no PIN", 4, 26);
+      c.drawRoundRect(2, 50, 236, 28, 4, TEAL);
+      c.setTextColor(BRIGHT);
+      c.drawString(pinText + ((millis() / 500) % 2 ? "_" : " "), 8, 55);
+      c.setTextColor(DIM);
+      c.drawString("Enter save   Del erase", 4, 88);
+      c.drawString("`  (Esc) cancel", 4, 110);
+      break;
+    }
     case HELP:
       c.fillScreen(BG);
-      drawHeader("Keys", "any key: back");
+      drawHeader("Keys", WiFi.status() == WL_CONNECTED ? "Web " + WiFi.localIP().toString() : String("any key: back"));
       c.setFont(FONT);
       c.setTextColor(FG);
       c.drawString(",  /   station back / next", 4, 21);
@@ -844,7 +931,7 @@ static void drawScreen() {
       c.drawString("Enter my stations  b browse", 4, 69);
       c.drawString("s save  m mute  r reconnect", 4, 85);
       c.drawString("w Wi-Fi  1-9 my station", 4, 101);
-      c.drawString("`  (Esc) back", 4, 117);
+      c.drawString("`  (Esc) back   k web PIN", 4, 117);
       break;
   }
   drawToast();
@@ -912,8 +999,9 @@ static void dumpScreen() {
 
 static void handleKey(char k) {
   if (screenOff) { setScreenOff(false); return; }  // any key wakes the screen and does nothing else
-  if (k == 'p' && mode != WIFI_PASS) { dumpScreen(); return; }  // screenshot to the USB log
-  if (mode != WIFI_PASS) {  // screen keys work everywhere but the password field
+  bool typing = mode == WIFI_PASS || mode == PIN_ENTRY;
+  if (k == 'p' && !typing) { dumpScreen(); return; }  // screenshot to the USB log
+  if (!typing) {  // screen keys work everywhere but the text fields
     if (k == 'o') { setScreenOff(true); return; }
     if (k == '[' || k == ']') {
       setBrightness(brightness + (k == ']' ? 32 : -32));
@@ -935,6 +1023,7 @@ static void handleKey(char k) {
         case 'b': mode = GENRE_LIST; cursor = genreCursor; break;
         case 'w': openWiFiPicker(); break;
         case 'h': mode = HELP; break;
+        case 'k': pinText = webPin; mode = PIN_ENTRY; break;
         case 's':
           if (playingFrom == 1 && playingIndex >= 0)
             showToast(saveStation(chartPlaying[playingIndex]) ? "Saved to My stations" : "Couldn't save");
@@ -982,6 +1071,18 @@ static void handleKey(char k) {
       else if (k == '\n') connectChosen(passSsid, passText);
       else if (k >= 32 && k < 127 && passText.length() < 63) passText += k;
       break;
+    case PIN_ENTRY:
+      if (k == '`' || k == '\t') mode = PLAYER;
+      else if (k == '\b') { if (pinText.length()) pinText.remove(pinText.length() - 1); }
+      else if (k == '\n') {
+        // Only take the new PIN once it's stored, so a restart can't quietly drop it.
+        bool stored = pinText.isEmpty() ? (!prefs.isKey("pin") || prefs.remove("pin"))
+                                        : prefs.putString("pin", pinText) == pinText.length();
+        if (stored) webPin = pinText;
+        showToast(!stored ? "Couldn't save the PIN" : webPin.isEmpty() ? "Web remote: no PIN" : "Web remote PIN set");
+        mode = PLAYER;
+      } else if (k >= '0' && k <= '9' && pinText.length() < 8) pinText += k;
+      break;
     case HELP:
       mode = PLAYER;
       break;
@@ -1006,6 +1107,366 @@ static void handleKeys() {
   if (st.del) handleKey('\b');
   for (char k : st.word) handleKey(k);
   if (st.enter) handleKey('\n');
+}
+
+// ---------------------------------------------------------------- web remote
+
+static void jsonStr(String& o, const String& s) {
+  o += '"';
+  for (char c : s) {
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", (unsigned)(uint8_t)c); o += b; }
+    else o += c;
+  }
+  o += '"';
+}
+
+static void jsonNum(String& o, const char* key, int v) {
+  char b[40];
+  snprintf(b, sizeof(b), ",\"%s\":%d", key, v);
+  o += b;
+}
+
+static void sendJson(int code, const String& body) { web.send(code, "application/json", body); }
+static void sendError(int code, const char* msg) { web.send(code, "text/plain", msg); }
+
+// Every /api call and the list download come from our own page: it adds an
+// X-Radio header, which a page from anywhere else can't send here (so it can't
+// change stations or reboot the radio), and the PIN, when one is set, as X-Pin.
+// After 5 wrong PINs in a row, PINs are refused for 30 seconds.
+static uint8_t pinFails = 0;
+static uint32_t pinLockUntil = 0;
+
+static bool webAllowed() {
+  if (!web.hasHeader("X-Radio")) { sendError(403, "Use the radio's own page"); return false; }
+  if (webPin.isEmpty()) return true;
+  if (pinLockUntil && (int32_t)(millis() - pinLockUntil) < 0) {
+    sendError(429, "Too many wrong PINs; wait half a minute");
+    return false;
+  }
+  if (web.header("X-Pin") == webPin) { pinFails = 0; return true; }
+  if (web.hasHeader("X-Pin") && web.header("X-Pin").length() && ++pinFails >= 5) {
+    pinFails = 0;
+    pinLockUntil = millis() + 30000;
+  }
+  sendError(401, "PIN needed");
+  return false;
+}
+
+static void webState() {
+  Station now;
+  {
+    std::lock_guard<std::mutex> lock(stationMx);
+    now = nowPlaying;
+  }
+  char title[128], status[48], codec[8];
+  getText(title, sizeof(title), nowTitle);
+  getText(status, sizeof(status), statusText);
+  getText(codec, sizeof(codec), codecText);
+  String o;
+  o.reserve(400);
+  o += "{\"v\":\"" APP_VERSION "\",\"name\":";
+  jsonStr(o, now.name);
+  o += ",\"title\":";
+  jsonStr(o, title);
+  o += ",\"status\":";
+  jsonStr(o, status);
+  o += ",\"codec\":";
+  jsonStr(o, codec);
+  o += ",\"chart\":";
+  jsonStr(o, playingFrom == 1 ? chartPlayingTitle : String());
+  o += ",\"ssid\":";
+  jsonStr(o, WiFi.SSID());
+  jsonNum(o, "vol", (volume * 100 + 127) / 255);  // rounded, so a slider set to 98 reads back 98
+  jsonNum(o, "bri", (brightness * 100 + 127) / 255);
+  jsonNum(o, "rev", listRev);
+  jsonNum(o, "bat", batteryPct);
+  jsonNum(o, "from", playingFrom);
+  jsonNum(o, "index", playingIndex);
+  jsonNum(o, "count", (int)listOf(playingFrom).size());
+  jsonNum(o, "buf", std::min(100, bufferPct.load()));
+  jsonNum(o, "rssi", WiFi.RSSI());
+  o += muted ? ",\"muted\":true" : ",\"muted\":false";
+  o += screenOff ? ",\"screenOff\":true}" : ",\"screenOff\":false}";
+  sendJson(200, o);
+}
+
+static void forgetNetwork(const String& ssid) {
+  std::vector<Net> keep;
+  int n = wifiPrefs.getInt("n", 0);
+  for (int i = 0; i < n; i++) {
+    String s = wifiPrefs.getString(("s" + String(i)).c_str());
+    if (s != ssid) keep.push_back({s, wifiPrefs.getString(("p" + String(i)).c_str())});
+  }
+  for (size_t i = 0; i < keep.size(); i++) {
+    wifiPrefs.putString(("s" + String(i)).c_str(), keep[i].ssid);
+    wifiPrefs.putString(("p" + String(i)).c_str(), keep[i].pwd);
+  }
+  for (int i = keep.size(); i < n; i++) {
+    wifiPrefs.remove(("s" + String(i)).c_str());
+    wifiPrefs.remove(("p" + String(i)).c_str());
+  }
+  wifiPrefs.putInt("n", keep.size());
+}
+
+// The chart row the page means, checked by name: the chart may have changed
+// on the radio since the page loaded it.
+static int chartRow() {
+  int i = web.arg("i").toInt();
+  if (i < 0 || i >= (int)charted.size() || charted[i].name != web.arg("n")) return -1;
+  return i;
+}
+
+static void webCmd() {
+  if (!webAllowed()) return;
+  String c = web.arg("c");
+  int v = web.arg("v").toInt();
+  if (c == "next" || c == "prev") {
+    if (playingIndex < 0) play(0, 0);
+    else play(playingFrom, playingIndex + (c == "next" ? 1 : -1));
+  } else if (c == "play") {
+    int i = web.arg("i").toInt();
+    if (web.arg("rev").toInt() != (long)listRev) return sendError(409, "The list changed on the radio; it has been reloaded");
+    if (i < 0 || i >= (int)stations.size()) return sendError(400, "No such station");
+    play(0, i);
+  } else if (c == "playchart") {
+    int i = chartRow();
+    if (i < 0) return sendError(409, "The chart changed on the radio; load it again");
+    chartPlaying = charted;
+    chartPlayingTitle = chartTitle;
+    play(1, i);
+  } else if (c == "save" || c == "savenow") {
+    const Station* s = nullptr;
+    if (c == "save") {
+      int i = chartRow();
+      if (i < 0) return sendError(409, "The chart changed on the radio; load it again");
+      s = &charted[i];
+    } else if (playingFrom == 1 && playingIndex >= 0 && playingIndex < (int)chartPlaying.size()) {
+      s = &chartPlaying[playingIndex];
+    }
+    if (!s || !saveStation(*s)) return sendError(500, "Couldn't save (SD card missing or list full)");
+    showToast("Saved to My stations");
+  } else if (c == "vol") {
+    volume = std::max(0, std::min(255, (v * 255 + 50) / 100));
+    muted = false;
+    applyVolume();
+    prefs.putInt("vol", volume);
+  } else if (c == "mute") {
+    muted = !muted;
+    applyVolume();
+  } else if (c == "bri") {
+    setBrightness((v * 255 + 50) / 100);
+  } else if (c == "screen") {
+    setScreenOff(v == 0);
+  } else if (c == "reconnect") {
+    if (playingIndex >= 0) play(playingFrom, playingIndex);
+  } else if (c == "forget") {
+    forgetNetwork(web.arg("s"));
+  } else if (c == "reboot") {
+    rebootAt = millis() + 800;  // after this reply has gone out
+    if (!screenOff) drawBusy("Restarting...");
+  } else {
+    return sendError(400, "Unknown command");
+  }
+  webState();
+}
+
+static void webStations() {
+  if (!webAllowed()) return;
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "application/json", "");
+  String o = "{\"rev\":" + String(listRev) + ",\"list\":[";
+  for (size_t i = 0; i < stations.size(); i++) {
+    if (i) o += ',';
+    o += '[';
+    jsonStr(o, stations[i].name);
+    o += ',';
+    jsonStr(o, stations[i].url);
+    o += ']';
+    if (o.length() > 1000) { web.sendContent(o); o = ""; }
+  }
+  o += "]}";
+  web.sendContent(o);
+  web.sendContent("");
+}
+
+// My stations replaced from the page: the new file is written beside the old
+// one first, and the old one is kept as station_list.txt.bak.
+static void webSaveStations() {
+  if (!webAllowed()) return;
+  if (!sdReady) return sendError(500, "No SD card in the radio");
+  // The page sends the list revision it edited: a list changed since (a station
+  // saved on the radio or from another page) isn't overwritten.
+  if (web.arg("rev").toInt() != (long)listRev) return sendError(409, "The list changed on the radio; it has been reloaded");
+  std::vector<Station> list;
+  {
+    String body = web.arg("plain");
+    if (body.length() > 16000) return sendError(413, "That list is too long");
+    // Parsing needs about as much room again as the text itself.
+    if (ESP.getMaxAllocHeap() < body.length() * 2 + 4096)
+      return sendError(503, "The radio is short on memory right now; try again in a moment");
+    int lines = 0;
+    for (int at = 0; at < (int)body.length();) {
+      int end = body.indexOf('\n', at);
+      if (end < 0) end = body.length();
+      int i = at;
+      while (i < end && isspace((unsigned char)body[i])) i++;
+      if (i < end && body[i] != '#') lines++;
+      at = end + 1;
+    }
+    if (lines > (int)MAX_STATIONS) return sendError(413, "The list holds up to 100 stations");
+    list = parseList(body);
+    if ((int)list.size() != lines) return sendError(400, "Some lines aren't stations: each needs a name and an http link");
+  }
+  if (list.empty()) return sendError(400, "No stations in that list");
+  File w = SD.open(NEW_FILE, FILE_WRITE);
+  if (!w) return sendError(500, "Couldn't write the SD card");
+  bool ok = writeAll(w, LIST_HEADER);
+  for (auto& s : list) {
+    s.name = fileName(s.name);
+    if (s.name.isEmpty()) s.name = s.url;
+    ok = ok && writeAll(w, s.name) && writeAll(w, ",") && writeAll(w, s.url) && writeAll(w, "\n");
+  }
+  w.close();
+  if (ok) {  // read it back: what's on the card has to parse to the same list
+    File r = SD.open(NEW_FILE);
+    String back = r ? r.readString() : String();
+    if (r) r.close();
+    ok = parseList(back).size() == list.size();
+  }
+  if (!ok) { SD.remove(NEW_FILE); return sendError(500, "Couldn't write the SD card"); }
+  SD.remove(BAK_FILE);
+  if (!SD.rename(STATION_FILE, BAK_FILE) || !SD.rename(NEW_FILE, STATION_FILE)) {
+    if (!SD.exists(STATION_FILE)) SD.rename(BAK_FILE, STATION_FILE);
+    SD.remove(NEW_FILE);
+    return sendError(500, "Couldn't replace the station list");
+  }
+  stations = std::move(list);
+  listRev++;
+  // Keep pointing at the station that's playing, wherever it moved.
+  if (playingFrom == 0) {
+    String url;
+    {
+      std::lock_guard<std::mutex> lock(stationMx);
+      url = nowPlaying.url;
+    }
+    playingIndex = -1;
+    for (size_t i = 0; i < stations.size(); i++)
+      if (stations[i].url == url) { playingIndex = i; prefs.putInt("st", i); break; }
+  }
+  if (mode == MY_LIST) cursor = std::min<int>(cursor, stations.size() - 1);
+  showToast("Station list updated");
+  logf("[radio] web: %d stations saved\n", (int)stations.size());
+  sendJson(200, "{\"count\":" + String((int)stations.size()) + ",\"rev\":" + String(listRev) + "}");
+}
+
+static void webGenres() {
+  if (!webAllowed()) return;
+  String o = "[";
+  for (int i = 0; i < GENRE_COUNT; i++) {
+    if (i) o += ',';
+    jsonStr(o, niceGenre(GENRES[i]));
+  }
+  sendJson(200, o + "]");
+}
+
+static void sendChart() {
+  if (mode == CHART) cursor = 0;
+  String o = "{\"title\":";
+  jsonStr(o, chartTitle);
+  o += ",\"stations\":[";
+  for (size_t i = 0; i < charted.size(); i++) {
+    if (i) o += ',';
+    jsonStr(o, charted[i].name);
+  }
+  sendJson(200, o + "]}");
+}
+
+static void webChart() {
+  if (!webAllowed()) return;
+  int g = web.arg("g").toInt();
+  if (g < 0 || g >= GENRE_COUNT) return sendError(400, "No such genre");
+  usOnly = web.arg("us") == "1";
+  String title = niceGenre(GENRES[g]) + (g >= 2 && usOnly ? " (USA)" : "");
+  if (!screenOff) drawBusy("Loading " + title + "...");
+  logHeap("before web chart");
+  bool ok = loadChart(g);
+  logHeap("after web chart");
+  if (!ok) return sendError(502, "Couldn't load the chart");
+  chartTitle = title;
+  genreCursor = g;
+  sendChart();
+}
+
+// The 10 most played stations whose name matches the search. They become the
+// chart, so the page plays and saves them just like a genre's.
+static void webSearch() {
+  if (!webAllowed()) return;
+  String q = web.arg("q");
+  q.trim();
+  if (q.length() < 2 || q.length() > 40) return sendError(400, "Search for 2 to 40 letters");
+  if (!screenOff) drawBusy("Searching " + q + "...");
+  int n = fetchStations("name=" + urlEncode(q) + "&order=clickcount&reverse=true&hidebroken=true&limit=60", 10);
+  logHeap("after web search");
+  if (n < 0) return sendError(502, "Couldn't reach the station directory");
+  if (n == 0) return sendError(404, "No stations found for that");
+  chartTitle = "Search: " + q;
+  sendChart();
+}
+
+static void webWiFi() {
+  if (!webAllowed()) return;
+  String o = "{\"ssid\":";
+  jsonStr(o, WiFi.SSID());
+  o += ",\"saved\":[";
+  int n = wifiPrefs.getInt("n", 0);
+  for (int i = 0; i < n; i++) {
+    if (i) o += ',';
+    jsonStr(o, wifiPrefs.getString(("s" + String(i)).c_str()));  // names only, never passwords
+  }
+  sendJson(200, o + "]}");
+}
+
+static void webDownload() {
+  if (!webAllowed()) return;
+  File f = sdReady ? SD.open(STATION_FILE) : File();
+  if (!f) return sendError(404, "No station list on the SD card");
+  web.sendHeader("Content-Disposition", "attachment; filename=station_list.txt");
+  web.streamFile(f, "text/plain; charset=utf-8");
+  f.close();
+}
+
+static void startWeb() {
+  web.on("/", HTTP_GET, [] { web.send_P(200, "text/html; charset=utf-8", WEB_PAGE); });
+  web.on("/api/state", HTTP_GET, [] { if (webAllowed()) webState(); });
+  web.on("/api/cmd", HTTP_POST, webCmd);
+  web.on("/api/stations", HTTP_GET, webStations);
+  web.on("/api/stations", HTTP_POST, webSaveStations);
+  web.on("/api/genres", HTTP_GET, webGenres);
+  web.on("/api/chart", HTTP_GET, webChart);
+  web.on("/api/search", HTTP_GET, webSearch);
+  web.on("/api/wifi", HTTP_GET, webWiFi);
+  web.on("/station_list.txt", HTTP_GET, webDownload);
+  web.onNotFound([] { sendError(404, "Not found"); });
+  static const char* headers[] = {"X-Radio", "X-Pin"};
+  web.collectHeaders(headers, 2);
+  web.begin();
+  if (MDNS.begin("archyradio")) MDNS.addService("http", "tcp", 80);
+  webOn = true;
+  String ip = WiFi.localIP().toString();
+  logf("[radio] web remote at http://%s/\n", ip.c_str());
+  logHeap("web on");
+  showToast("Remote: " + ip);
+  toastUntil = millis() + 6000;
+}
+
+static void webLoop() {
+  if (!webOn) {
+    if (WiFi.status() == WL_CONNECTED) startWeb();
+    return;
+  }
+  web.handleClient();
+  if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) ESP.restart();
 }
 
 // ---------------------------------------------------------------- setup/loop
@@ -1058,6 +1519,7 @@ void setup() {
   prefs.begin("archyradio", false);
   wifiPrefs.begin("archywifi", false);
   volume = prefs.getInt("vol", 128);
+  webPin = prefs.isKey("pin") ? prefs.getString("pin", "") : String();  // no error log on a first start
   applyVolume();
   int startBrightness = d.getBrightness();  // what Launcher left it at, until [ or ] is pressed
   if (startBrightness < 16) startBrightness = 128;
@@ -1099,6 +1561,7 @@ void loop() {
   if (firstPass) esp_rom_printf("[radio] loop: update ok\n");
   handleKeys();
   if (firstPass) esp_rom_printf("[radio] loop: keys ok\n");
+  webLoop();
   uint32_t now = millis();
   static uint32_t lastBattery = 0;
   if (now - lastBattery >= 10000) { lastBattery = now; readBattery(); }
@@ -1111,8 +1574,9 @@ void loop() {
   }
   if (now - lastBeat >= 5000) {
     lastBeat = now;
-    esp_rom_printf("[radio] beat %u s mode=%d draws=%u heap=%u wifi=%d bat=%d screen=%s\n", (unsigned)(now / 1000),
-                   (int)mode, (unsigned)draws, (unsigned)ESP.getFreeHeap(), (int)WiFi.status(), batteryPct,
+    esp_rom_printf("[radio] beat %u s mode=%d draws=%u heap=%u largest=%u wifi=%d bat=%d screen=%s\n",
+                   (unsigned)(now / 1000), (int)mode, (unsigned)draws, (unsigned)ESP.getFreeHeap(),
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (int)WiFi.status(), batteryPct,
                    screenOff ? "off" : "on");
   }
   delay(5);
