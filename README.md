@@ -10,6 +10,7 @@ A Wi-Fi internet radio for the **M5Stack Cardputer ADV** (it also runs on the or
 - **"Now playing"** song titles from the stream
 - **Wi-Fi setup on the device:** pick your network and type its password once; it's remembered (up to five networks)
 - **Big, easy-to-read text:** soft gray on near-black with teal highlights
+- **Battery gauge** next to the volume, brightness keys, and a screen-off mode that keeps the music playing
 
 ## Screens
 
@@ -41,6 +42,8 @@ On first start, pick your Wi-Fi network and type its password. After that it con
 | `m` | mute |
 | `r` | reconnect |
 | `w` | Wi-Fi networks |
+| `[` `]` | screen brightness down / up (remembered) |
+| `o` | screen off; the radio keeps playing and any key turns the screen back on |
 | `h` | help |
 | `` ` `` (Esc) | back |
 

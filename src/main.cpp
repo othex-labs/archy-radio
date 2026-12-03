@@ -14,6 +14,7 @@
 // Keys:  , /  previous / next station      ; .  volume up / down
 //        Enter  my stations    b  browse genres    w  Wi-Fi    h  help
 //        m  mute    r  reconnect    s  save station    1-9  my station 1-9
+//        [ ]  brightness down / up    o  screen off (any key turns it back on)
 //        `  (Esc) back
 //
 // Audio: ESP8266Audio decodes, AudioOutputM5Speaker hands the PCM to
@@ -40,7 +41,7 @@
 #include "ArchyStream.h"
 #include "ArchyHls.h"
 
-#define APP_VERSION "1.1.6"
+#define APP_VERSION "1.1.7"
 
 // Cardputer SD card and the Cap LoRa module share one SPI bus.
 static constexpr int SD_SCK = 40, SD_MISO = 39, SD_MOSI = 14, SD_CS = 12;
@@ -87,6 +88,9 @@ static char codecText[8] = "";
 static Preferences prefs;
 static int volume = 128;
 static bool muted = false;
+static int brightness = 128;      // backlight, 16-255
+static bool screenOff = false;    // o: backlight off and no drawing; the radio keeps playing
+static int batteryPct = -1;       // -1 until the first reading
 
 static void setText(char* dst, size_t n, const char* s) {
   portENTER_CRITICAL(&textMux);
@@ -596,6 +600,32 @@ static void showToast(const String& s) { toast = s; toastUntil = millis() + 2500
 
 static void applyVolume() { M5Cardputer.Speaker.setVolume(muted ? 0 : volume); }
 
+static void setBrightness(int b) {
+  brightness = std::max(16, std::min(255, b));
+  M5Cardputer.Display.setBrightness(brightness);
+  prefs.putInt("bri", brightness);
+}
+
+static void setScreenOff(bool off) {
+  screenOff = off;
+  auto& d = M5Cardputer.Display;
+  if (off) { d.setBrightness(0); d.sleep(); }
+  else { d.wakeup(); d.setBrightness(brightness); }
+}
+
+// The battery level from its voltage (an ADC pin on the Cardputer), averaged
+// over a few readings since the audio load makes single ones jumpy.
+static void readBattery() {
+  int sum = 0, n = 0;
+  for (int i = 0; i < 4; i++) {
+    int v = (int)M5Cardputer.Power.getBatteryLevel();
+    if (v >= 0) { sum += v; n++; }
+  }
+  if (!n) return;
+  int v = std::min(100, sum / n);
+  batteryPct = batteryPct < 0 ? v : (batteryPct * 3 + v) / 4;
+}
+
 static std::vector<Station>& listOf(int from) { return from == 1 ? chartPlaying : stations; }
 
 static void play(int from, int i) {
@@ -666,11 +696,20 @@ static void drawPlayer() {
   c.setTextDatum(top_left);
   c.setTextColor(TEAL);
   c.drawString("Archy Radio", 4, 1);
-  for (int i = 0; i < 4; i++) c.fillRect(130 + i * 5, 13 - i * 3, 3, 3 + i * 3, i < bars ? FG : LINE);
+  // right to left: volume, battery, Wi-Fi bars
+  String vol = muted ? String("Muted") : "Vol " + String(volume * 100 / 255) + "%";
+  int x = 236 - c.textWidth(vol);
   c.setTextColor(muted ? ALERT : FG);
-  c.setTextDatum(top_right);
-  c.drawString(muted ? String("Muted") : "Vol " + String(volume * 100 / 255) + "%", 236, 1);
-  c.setTextDatum(top_left);
+  c.drawString(vol, x, 1);
+  if (batteryPct >= 0) {
+    x -= 26;  // a 20x10 battery with its tip on the right
+    Pal col = batteryPct <= 15 ? ALERT : FG;
+    c.drawRect(x, 5, 18, 10, col);
+    c.fillRect(x + 18, 8, 2, 4, col);
+    c.fillRect(x + 2, 7, (14 * batteryPct + 50) / 100, 6, col);
+  }
+  x -= 24;
+  for (int i = 0; i < 4; i++) c.fillRect(x + i * 5, 13 - i * 3, 3, 3 + i * 3, i < bars ? FG : LINE);
   c.drawFastHLine(0, 19, 240, LINE);
 
   Station now;
@@ -799,12 +838,13 @@ static void drawScreen() {
       drawHeader("Keys", "any key: back");
       c.setFont(FONT);
       c.setTextColor(FG);
-      c.drawString(",  /   station back / next", 4, 22);
-      c.drawString(";  .   volume up / down", 4, 40);
-      c.drawString("Enter my stations  b browse", 4, 58);
-      c.drawString("s save  m mute  r reconnect", 4, 76);
-      c.drawString("w Wi-Fi  1-9 my station", 4, 94);
-      c.drawString("`  (Esc) back", 4, 112);
+      c.drawString(",  /   station back / next", 4, 21);
+      c.drawString(";  .   volume up / down", 4, 37);
+      c.drawString("[  ]   brightness  o screen off", 4, 53);
+      c.drawString("Enter my stations  b browse", 4, 69);
+      c.drawString("s save  m mute  r reconnect", 4, 85);
+      c.drawString("w Wi-Fi  1-9 my station", 4, 101);
+      c.drawString("`  (Esc) back", 4, 117);
       break;
   }
   drawToast();
@@ -871,7 +911,16 @@ static void dumpScreen() {
 }
 
 static void handleKey(char k) {
+  if (screenOff) { setScreenOff(false); return; }  // any key wakes the screen and does nothing else
   if (k == 'p' && mode != WIFI_PASS) { dumpScreen(); return; }  // screenshot to the USB log
+  if (mode != WIFI_PASS) {  // screen keys work everywhere but the password field
+    if (k == 'o') { setScreenOff(true); return; }
+    if (k == '[' || k == ']') {
+      setBrightness(brightness + (k == ']' ? 32 : -32));
+      showToast("Brightness " + String(brightness * 100 / 255) + "%");
+      return;
+    }
+  }
   bool connected = WiFi.status() == WL_CONNECTED;
   switch (mode) {
     case PLAYER:
@@ -1010,6 +1059,11 @@ void setup() {
   wifiPrefs.begin("archywifi", false);
   volume = prefs.getInt("vol", 128);
   applyVolume();
+  int startBrightness = d.getBrightness();  // what Launcher left it at, until [ or ] is pressed
+  if (startBrightness < 16) startBrightness = 128;
+  brightness = std::max(16, std::min(255, (int)prefs.getInt("bri", startBrightness)));
+  d.setBrightness(brightness);
+  readBattery();
 
   step("speaker");
   sdReady = mountSD();
@@ -1046,7 +1100,9 @@ void loop() {
   handleKeys();
   if (firstPass) esp_rom_printf("[radio] loop: keys ok\n");
   uint32_t now = millis();
-  if (now - lastDraw >= 100) {
+  static uint32_t lastBattery = 0;
+  if (now - lastBattery >= 10000) { lastBattery = now; readBattery(); }
+  if (!screenOff && now - lastDraw >= 100) {
     lastDraw = now;
     scroll += 3;
     drawScreen();
@@ -1055,8 +1111,9 @@ void loop() {
   }
   if (now - lastBeat >= 5000) {
     lastBeat = now;
-    esp_rom_printf("[radio] beat %u s mode=%d draws=%u heap=%u wifi=%d\n", (unsigned)(now / 1000), (int)mode,
-                   (unsigned)draws, (unsigned)ESP.getFreeHeap(), (int)WiFi.status());
+    esp_rom_printf("[radio] beat %u s mode=%d draws=%u heap=%u wifi=%d bat=%d screen=%s\n", (unsigned)(now / 1000),
+                   (int)mode, (unsigned)draws, (unsigned)ESP.getFreeHeap(), (int)WiFi.status(), batteryPct,
+                   screenOff ? "off" : "on");
   }
   delay(5);
 }
