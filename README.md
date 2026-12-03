@@ -43,6 +43,8 @@ Once the radio is on Wi-Fi it serves its own remote control page. Its address sh
 2. Copy it to your SD card (for example into `/firmware`).
 3. In M5Launcher, choose **SD**, pick `ArchyRadio.bin` and install it.
 
+Without Launcher: `ArchyRadio-merged.bin` in the same release is the full flash image for M5Burner or esptool (`esptool.py --chip esp32s3 write_flash 0x0 ArchyRadio-merged.bin`). It replaces whatever is on the device.
+
 On first start, pick your Wi-Fi network and type its password. After that it connects by itself and plays your last station.
 
 ## Keys
