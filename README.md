@@ -117,6 +117,8 @@ M5Stack and Cardputer are trademarks of M5Stack Technology Co., Ltd. Archy Radio
 
 ## License
 
-GPL-3.0; see [LICENSE](LICENSE).
+Archy Radio's own source code is MIT; see [LICENSE](LICENSE).
+
+The built app (`ArchyRadio.bin` and `ArchyRadio-merged.bin`) also contains the libraries listed under Credits, including ESP8266Audio (GPL-3.0), so the binary as a whole is distributed under GPL-3.0.
 
 Made by [Othex Corp](https://othexcorp.com).
